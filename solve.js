@@ -22,10 +22,12 @@
 //
 // Speed: lines are interned to small integers once, so every comparison in
 // the search is one integer compare; the search keeps the furthest old-line
-// count of every diagonal of every edit depth in flat Int32Arrays (no object
-// per step, no per-step allocation in the hot loop), and the script is
-// rebuilt by walking that table backwards from the end. The patch is
-// rendered with a single join at the end.
+// count of only the two rows it is working on, holding exactly the diagonals
+// a depth can reach (d+1 of them, indexed densely, the unreachable
+// parities never visited), and records each step's direction — deletion or
+// insertion — as a single bit in one flat trace, so the script is rebuilt by
+// walking those bits backwards and replaying the snakes forwards. The patch
+// is rendered with a single join at the end.
 
 /** The patch's first word. */
 const FORMAT = 'makefun-diff/1';
@@ -64,125 +66,208 @@ function tokenize(text, intern) {
  * The edit runs of the middle slices A (old, N lines) into B (new, M lines):
  * [{ kind, count }] in order, kind 0 keep, 1 delete, 2 insert. The search is
  * Myers's greedy search with make.fun's tie-break; the runs are rebuilt by
- * walking the table of furthest points backwards from the end.
+ * walking the direction trace backwards and replaying the snakes forwards.
  */
 function myersRuns(A, B, N, M) {
-  // Vs[d] is the furthest old-line count reached on each diagonal k of depth
-  // d, at index i = k + d + 2 (i = 2..2d+2); the two slots at each end are
-  // padding held at -1, so the hot loop reads its two (d-1)-neighbours with
-  // no bounds guards: diagonal k-1 at prev[i-2], diagonal k+1 at prev[i].
-  // -1 means no path on that diagonal.
-  const Vs = [];
-  // Depth 0: the snake from the first lines.
-  const v0 = new Int32Array(6);
+  // Two working rows, compact parity indexing: row d holds exactly its d+1
+  // reachable diagonals, index j = 0..d, diagonal k = 2*j - d. A diagonal's
+  // neighbours in the previous row are j-1 (diagonal k-1) and j (diagonal
+  // k+1); the two ends have one neighbour each. -1 means no path there.
+  const maxD = N + M;
+  let prev = new Int32Array(maxD + 1);
+  let cur = new Int32Array(maxD + 1);
+  // The direction trace: one bit per (depth, reachable diagonal), in flat
+  // triangular order, bit t = d*(d+1)/2 + j. Set means the step into that
+  // diagonal was a deletion, clear an insertion. Depth 0's bit is never
+  // read, but it still occupies its slot so the later bits land where the
+  // backward walk expects them. Bits are packed into 32-bit words by a
+  // running accumulator, so the hot loop never touches the trace array.
+  let trace = new Uint32Array(4096);
+  let acc = 0;
+  let accN = 0;
+  let wpos = 0;
+  const growTrace = () => {
+    const bigger = new Uint32Array(trace.length * 2);
+    bigger.set(trace);
+    trace = bigger;
+  };
+  // Depth 0: the snake from the first lines, diagonal k = 0.
   let x = 0;
   let y = 0;
   while (x < N && y < M && A[x] === B[y]) {
     x++;
     y++;
   }
-  v0[0] = -1;
-  v0[1] = -1;
-  v0[2] = x;
-  v0[3] = -1;
-  v0[4] = -1;
-  v0[5] = -1;
-  Vs.push(v0);
+  cur[0] = x;
+  accN = 1; // depth 0's bit (clear) occupies slot 0
+  let tmp = prev;
+  prev = cur;
+  cur = tmp;
   let D = 0;
   let kF = 0;
   if (x !== N || y !== M) {
     let done = false;
-    for (let d = 1; d <= N + M && !done; d++) {
-      const prev = Vs[d - 1];
-      const cur = new Int32Array(2 * d + 6);
-      cur[0] = -1;
-      cur[1] = -1;
-      cur[2 * d + 3] = -1;
-      cur[2 * d + 4] = -1;
-      cur[2 * d + 5] = -1;
-      Vs.push(cur);
-      for (let i = 2; i <= 2 * d + 2; i++) {
-        const k = i - d - 2;
-        // The (d-1)-points on diagonals k-1 (index i-2) and k+1 (index i).
-        const xr = prev[i - 2];
-        const xa = prev[i];
-        // A move past the end of either text is no candidate.
-        const canRemove = xr >= 0 && xr < N;
-        const canAdd = xa >= 0 && xa - k <= M;
-        if (!canRemove && !canAdd) {
-          cur[i] = -1;
-          continue;
-        }
-        // The candidate further into the old text, the deletion on a tie.
-        let x0 = canRemove && (!canAdd || xr + 1 >= xa) ? xr + 1 : xa;
+    for (let d = 1; d <= maxD && !done; d++) {
+      // The two edge diagonals have one neighbour each; the inner ones have
+      // both, so the hot loop reads them with no guards.
+      let j = 0;
+      let k = -d;
+      let xa = prev[0];
+      let x0 = -1;
+      let isDel = 0;
+      if (xa >= 0 && xa + d <= M) {
+        x0 = xa;
         let y0 = x0 - k;
-        // Follow every run of equal lines as far as it goes.
         while (x0 < N && y0 < M && A[x0] === B[y0]) {
           x0++;
           y0++;
         }
-        cur[i] = x0;
-        if (x0 === N && y0 === M) {
-          D = d;
-          kF = k;
-          done = true;
-          break;
+      }
+      cur[0] = x0;
+      acc |= isDel << accN;
+      if (++accN === 32) {
+        if (wpos === trace.length) growTrace();
+        trace[wpos++] = acc;
+        acc = 0;
+        accN = 0;
+      }
+      if (x0 === N && x0 - k === M) {
+        D = d;
+        kF = k;
+        done = true;
+      } else {
+        for (j = 1; j < d && !done; j++) {
+          k = 2 * j - d;
+          const xr = prev[j - 1];
+          xa = prev[j];
+          const canRemove = xr >= 0 && xr < N;
+          const canAdd = xa >= 0 && xa - k <= M;
+          isDel = 0;
+          x0 = -1;
+          if (canRemove || canAdd) {
+            if (canRemove && (!canAdd || xr + 1 >= xa)) {
+              isDel = 1;
+              x0 = xr + 1;
+            } else {
+              x0 = xa;
+            }
+            let y0 = x0 - k;
+            while (x0 < N && y0 < M && A[x0] === B[y0]) {
+              x0++;
+              y0++;
+            }
+          }
+          cur[j] = x0;
+          acc |= isDel << accN;
+          if (++accN === 32) {
+            if (wpos === trace.length) growTrace();
+            trace[wpos++] = acc;
+            acc = 0;
+            accN = 0;
+          }
+          if (x0 === N && x0 - k === M) {
+            D = d;
+            kF = k;
+            done = true;
+          }
+        }
+        if (!done) {
+          // j = d, diagonal k = d: only a deletion, from prev[d-1].
+          k = d;
+          const xr = prev[d - 1];
+          isDel = 0;
+          x0 = -1;
+          if (xr >= 0 && xr < N) {
+            isDel = 1;
+            x0 = xr + 1;
+            let y0 = x0 - k;
+            while (x0 < N && y0 < M && A[x0] === B[y0]) {
+              x0++;
+              y0++;
+            }
+          }
+          cur[d] = x0;
+          acc |= isDel << accN;
+          if (++accN === 32) {
+            if (wpos === trace.length) growTrace();
+            trace[wpos++] = acc;
+            acc = 0;
+            accN = 0;
+          }
+          if (x0 === N && x0 - k === M) {
+            D = d;
+            kF = k;
+            done = true;
+          }
         }
       }
+      tmp = prev;
+      prev = cur;
+      cur = tmp;
     }
   }
+  if (accN > 0) {
+    if (wpos === trace.length) growTrace();
+    trace[wpos++] = acc;
+  }
 
-  // Walk the table backwards from the end, collecting the runs in reverse:
-  // each depth contributes its snake of kept lines, then its one edit.
-  const revKind = [];
-  const revCount = [];
+  // Walk the trace backwards from the end, collecting the edits in
+  // reverse: each depth contributes its one edit, deletion or insertion.
+  const revOps = [];
   let k = kF;
   for (let d = D; d >= 1; d--) {
-    const prev = Vs[d - 1];
-    const i = k + d + 2;
-    const xEnd = Vs[d][i];
-    const xr = prev[i - 2];
-    const xa = prev[i];
-    const canRemove = xr >= 0 && xr < N;
-    const canAdd = xa >= 0 && xa - k <= M;
-    if (canRemove && (!canAdd || xr + 1 >= xa)) {
-      const keep = xEnd - (xr + 1);
-      if (keep > 0) {
-        revKind.push(KEEP);
-        revCount.push(keep);
-      }
-      revKind.push(DELETE);
-      revCount.push(1);
+    const j = (k + d) / 2;
+    const t = (d * (d + 1)) / 2 + j;
+    const word = (t / 32) | 0;
+    const isDel = (trace[word] >>> (t - word * 32)) & 1;
+    if (isDel) {
+      revOps.push(DELETE);
       k--;
     } else {
-      const keep = xEnd - xa;
-      if (keep > 0) {
-        revKind.push(KEEP);
-        revCount.push(keep);
-      }
-      revKind.push(INSERT);
-      revCount.push(1);
+      revOps.push(INSERT);
       k++;
     }
   }
-  // The depth-0 snake, from the first lines.
-  const keep0 = Vs[0][2];
-  if (keep0 > 0) {
-    revKind.push(KEEP);
-    revCount.push(keep0);
-  }
-  // Reverse, merging runs of one kind.
+
+  // Replay the recorded edits forward from the first lines: each edit is
+  // preceded by the snake of kept lines from where the previous step left
+  // off, and the last snake runs to the ends. The snakes are the same runs
+  // the search followed, so the runs are the search's runs.
   const kinds = [];
   const counts = [];
-  for (let i = revKind.length - 1; i >= 0; i--) {
-    const kind = revKind[i];
-    const count = revCount[i];
+  const pushRun = (kind, count) => {
+    if (count <= 0) return;
     if (kinds.length > 0 && kinds[kinds.length - 1] === kind) counts[counts.length - 1] += count;
     else {
       kinds.push(kind);
       counts.push(count);
     }
+  };
+  x = 0;
+  y = 0;
+  for (let i = revOps.length - 1; i >= 0; i--) {
+    let s = 0;
+    while (x < N && y < M && A[x] === B[y]) {
+      x++;
+      y++;
+      s++;
+    }
+    if (s > 0) pushRun(KEEP, s);
+    if (revOps[i] === DELETE) {
+      pushRun(DELETE, 1);
+      x++;
+    } else {
+      pushRun(INSERT, 1);
+      y++;
+    }
   }
+  let s = 0;
+  while (x < N && y < M && A[x] === B[y]) {
+    x++;
+    y++;
+    s++;
+  }
+  if (s > 0) pushRun(KEEP, s);
   return { kinds, counts };
 }
 
@@ -214,10 +299,12 @@ export function run(input) {
   const newT = tokenize(newText, intern);
   const oldLines = oldT.lines;
   const newLines = newT.lines;
-  const a = Int32Array.from(oldT.ids);
-  const b = Int32Array.from(newT.ids);
-  const n = a.length;
-  const m = b.length;
+  const n = oldT.ids.length;
+  const m = newT.ids.length;
+  const a = new Int32Array(n);
+  for (let i = 0; i < n; i++) a[i] = oldT.ids[i];
+  const b = new Int32Array(m);
+  for (let i = 0; i < m; i++) b[i] = newT.ids[i];
 
   // The common prefix, then the common suffix of what is left.
   let prefix = 0;
