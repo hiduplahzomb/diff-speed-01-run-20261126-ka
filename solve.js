@@ -20,14 +20,16 @@
 // text with no newline is written with one and followed by a line "%".
 // Identical texts are the first line alone.
 //
-// Speed: lines are interned to small integers once, so every comparison in
-// the search is one integer compare; the search keeps the furthest old-line
-// count of only the two rows it is working on, holding exactly the diagonals
-// a depth can reach (d+1 of them, indexed densely, the unreachable
-// parities never visited), and records each step's direction — deletion or
-// insertion — as a single bit in one flat trace, so the script is rebuilt by
-// walking those bits backwards and replaying the snakes forwards. The patch
-// is rendered with a single join at the end.
+// Speed: the common prefix and suffix are cut first by direct string
+// comparison, so only the middle lines are interned to small integers; the
+// search keeps the furthest old-line count of only the two rows it is
+// working on, holding exactly the diagonals a depth can reach (d+1 of them,
+// indexed densely, the unreachable parities never visited), and records
+// each step's direction — deletion or insertion — as a single bit in one
+// flat trace, so the script is rebuilt by walking those bits backwards and
+// replaying the snakes forwards. The patch is rendered with a single join
+// at the end. Every helper is a top-level function taking its inputs as
+// arguments — no per-call closures — so the hot loops stay optimised.
 
 /** The patch's first word. */
 const FORMAT = 'makefun-diff/1';
@@ -40,35 +42,76 @@ const KEEP = 0;
 const DELETE = 1;
 const INSERT = 2;
 
+/** The direction trace's starting size, in 32-bit words (131072 words = 512 KiB). */
+const TRACE_INIT_WORDS = 131072;
+
 /** A text's lines, each with its "\n" (the last one without, when the text does not end in one). */
-function tokenize(text, intern) {
+function splitLines(text) {
   const lines = [];
-  const ids = [];
   let start = 0;
   const len = text.length;
   while (start < len) {
     const nl = text.indexOf('\n', start);
     if (nl < 0) {
-      const line = text.slice(start);
-      lines.push(line);
-      ids.push(intern(line));
+      lines.push(text.slice(start));
       break;
     }
-    const line = text.slice(start, nl + 1);
-    lines.push(line);
-    ids.push(intern(line));
+    lines.push(text.slice(start, nl + 1));
     start = nl + 1;
   }
-  return { lines, ids };
+  return lines;
 }
 
 /**
- * The edit runs of the middle slices A (old, N lines) into B (new, M lines):
- * [{ kind, count }] in order, kind 0 keep, 1 delete, 2 insert. The search is
- * Myers's greedy search with make.fun's tie-break; the runs are rebuilt by
- * walking the direction trace backwards and replaying the snakes forwards.
+ * The lines lines[lo..hi) interned to small integers in a fresh Int32Array,
+ * sharing one map across both texts so equal lines are equal integers.
+ * Returns the ids and the next free id, so the caller can chain the second
+ * text onto the same numbering.
  */
-function myersRuns(A, B, N, M) {
+function internRange(lines, lo, hi, map, nextId) {
+  const ids = new Int32Array(hi - lo);
+  for (let i = lo; i < hi; i++) {
+    const line = lines[i];
+    const found = map.get(line);
+    if (found !== undefined) ids[i - lo] = found;
+    else {
+      ids[i - lo] = nextId;
+      map.set(line, nextId);
+      nextId++;
+    }
+  }
+  return { ids, nextId };
+}
+
+/** A trace grown to twice its size, its words carried over. */
+function growTrace(trace) {
+  const bigger = new Uint32Array(trace.length * 2);
+  bigger.set(trace);
+  return bigger;
+}
+
+/** A run appended to a kinds/counts pair, merging with the previous run of the same kind. */
+function pushRun(kinds, counts, kind, count) {
+  if (count <= 0) return;
+  if (kinds.length > 0 && kinds[kinds.length - 1] === kind) counts[counts.length - 1] += count;
+  else {
+    kinds.push(kind);
+    counts.push(count);
+  }
+}
+
+/**
+ * Myers's greedy search over the middle slices A (old, N lines) into B
+ * (new, M lines), with make.fun's tie-break. Returns the shortest edit
+ * distance D, the final diagonal kF, and the direction trace: one bit per
+ * (depth, reachable diagonal), in flat triangular order, bit
+ * t = d*(d+1)/2 + j, set when the step into that diagonal was a deletion,
+ * clear for an insertion. Depth 0's bit is never read, but it still occupies
+ * its slot so the later bits land where the backward walk expects them.
+ * Bits are packed into 32-bit words by a running accumulator, so the hot
+ * loop never touches the trace array.
+ */
+function myersSearch(A, B, N, M) {
   // Two working rows, compact parity indexing: row d holds exactly its d+1
   // reachable diagonals, index j = 0..d, diagonal k = 2*j - d. A diagonal's
   // neighbours in the previous row are j-1 (diagonal k-1) and j (diagonal
@@ -76,21 +119,13 @@ function myersRuns(A, B, N, M) {
   const maxD = N + M;
   let prev = new Int32Array(maxD + 1);
   let cur = new Int32Array(maxD + 1);
-  // The direction trace: one bit per (depth, reachable diagonal), in flat
-  // triangular order, bit t = d*(d+1)/2 + j. Set means the step into that
-  // diagonal was a deletion, clear an insertion. Depth 0's bit is never
-  // read, but it still occupies its slot so the later bits land where the
-  // backward walk expects them. Bits are packed into 32-bit words by a
-  // running accumulator, so the hot loop never touches the trace array.
-  let trace = new Uint32Array(4096);
+  let trace = new Uint32Array(TRACE_INIT_WORDS);
   let acc = 0;
   let accN = 0;
   let wpos = 0;
-  const growTrace = () => {
-    const bigger = new Uint32Array(trace.length * 2);
-    bigger.set(trace);
-    trace = bigger;
-  };
+  // The end (N, M) sits on diagonal N - M, so only that diagonal can ever
+  // finish the search; the check below is skipped everywhere else.
+  const kT = N - M;
   // Depth 0: the snake from the first lines, diagonal k = 0.
   let x = 0;
   let y = 0;
@@ -106,18 +141,19 @@ function myersRuns(A, B, N, M) {
   let D = 0;
   let kF = 0;
   if (x !== N || y !== M) {
-    let done = false;
-    for (let d = 1; d <= maxD && !done; d++) {
-      // The two edge diagonals have one neighbour each; the inner ones have
-      // both, so the hot loop reads them with no guards.
-      let j = 0;
+    search:
+    for (let d = 1; d <= maxD; d++) {
+      // k runs through the row's diagonals in steps of 2, starting at -d.
       let k = -d;
+      // j = 0, diagonal k = -d: only an insertion, from prev[0].
+      // xa carries prev[j] into the next iteration, where it is the
+      // left neighbour prev[j-1] — so each row value is read once.
       let xa = prev[0];
       let x0 = -1;
       let isDel = 0;
       if (xa >= 0 && xa + d <= M) {
         x0 = xa;
-        let y0 = x0 - k;
+        let y0 = x0 + d;
         while (x0 < N && y0 < M && A[x0] === B[y0]) {
           x0++;
           y0++;
@@ -126,80 +162,77 @@ function myersRuns(A, B, N, M) {
       cur[0] = x0;
       acc |= isDel << accN;
       if (++accN === 32) {
-        if (wpos === trace.length) growTrace();
+        if (wpos === trace.length) trace = growTrace(trace);
         trace[wpos++] = acc;
         acc = 0;
         accN = 0;
       }
-      if (x0 === N && x0 - k === M) {
+      if (k === kT && x0 === N) {
         D = d;
         kF = k;
-        done = true;
-      } else {
-        for (j = 1; j < d && !done; j++) {
-          k = 2 * j - d;
-          const xr = prev[j - 1];
-          xa = prev[j];
-          const canRemove = xr >= 0 && xr < N;
-          const canAdd = xa >= 0 && xa - k <= M;
-          isDel = 0;
-          x0 = -1;
-          if (canRemove || canAdd) {
-            if (canRemove && (!canAdd || xr + 1 >= xa)) {
-              isDel = 1;
-              x0 = xr + 1;
-            } else {
-              x0 = xa;
-            }
-            let y0 = x0 - k;
-            while (x0 < N && y0 < M && A[x0] === B[y0]) {
-              x0++;
-              y0++;
-            }
-          }
-          cur[j] = x0;
-          acc |= isDel << accN;
-          if (++accN === 32) {
-            if (wpos === trace.length) growTrace();
-            trace[wpos++] = acc;
-            acc = 0;
-            accN = 0;
-          }
-          if (x0 === N && x0 - k === M) {
-            D = d;
-            kF = k;
-            done = true;
-          }
-        }
-        if (!done) {
-          // j = d, diagonal k = d: only a deletion, from prev[d-1].
-          k = d;
-          const xr = prev[d - 1];
-          isDel = 0;
-          x0 = -1;
-          if (xr >= 0 && xr < N) {
+        break search;
+      }
+      for (let j = 1; j < d; j++) {
+        k += 2;
+        const xr = xa;
+        xa = prev[j];
+        const canRemove = xr >= 0 && xr < N;
+        const canAdd = xa >= 0 && xa - k <= M;
+        isDel = 0;
+        x0 = -1;
+        if (canRemove || canAdd) {
+          if (canRemove && (!canAdd || xr + 1 >= xa)) {
             isDel = 1;
             x0 = xr + 1;
-            let y0 = x0 - k;
-            while (x0 < N && y0 < M && A[x0] === B[y0]) {
-              x0++;
-              y0++;
-            }
+          } else {
+            x0 = xa;
           }
-          cur[d] = x0;
-          acc |= isDel << accN;
-          if (++accN === 32) {
-            if (wpos === trace.length) growTrace();
-            trace[wpos++] = acc;
-            acc = 0;
-            accN = 0;
-          }
-          if (x0 === N && x0 - k === M) {
-            D = d;
-            kF = k;
-            done = true;
+          let y0 = x0 - k;
+          while (x0 < N && y0 < M && A[x0] === B[y0]) {
+            x0++;
+            y0++;
           }
         }
+        cur[j] = x0;
+        acc |= isDel << accN;
+        if (++accN === 32) {
+          if (wpos === trace.length) trace = growTrace(trace);
+          trace[wpos++] = acc;
+          acc = 0;
+          accN = 0;
+        }
+        if (k === kT && x0 === N) {
+          D = d;
+          kF = k;
+          break search;
+        }
+      }
+      // j = d, diagonal k = d: only a deletion, from prev[d-1] (carried in xa).
+      k += 2;
+      const xr = xa;
+      isDel = 0;
+      x0 = -1;
+      if (xr >= 0 && xr < N) {
+        isDel = 1;
+        x0 = xr + 1;
+        let y0 = x0 - k;
+        while (x0 < N && y0 < M && A[x0] === B[y0]) {
+          x0++;
+          y0++;
+        }
+      }
+      cur[d] = x0;
+      acc |= isDel << accN;
+      if (++accN === 32) {
+        if (wpos === trace.length) trace = growTrace(trace);
+        trace[wpos++] = acc;
+        acc = 0;
+        accN = 0;
+      }
+      if (k === kT && x0 === N) {
+        D = d;
+        kF = k;
+        break search;
       }
       tmp = prev;
       prev = cur;
@@ -207,10 +240,19 @@ function myersRuns(A, B, N, M) {
     }
   }
   if (accN > 0) {
-    if (wpos === trace.length) growTrace();
+    if (wpos === trace.length) trace = growTrace(trace);
     trace[wpos++] = acc;
   }
+  return { D, kF, trace };
+}
 
+/**
+ * The edit runs of the middle slices A (old, N lines) into B (new, M lines):
+ * [{ kind, count }] in order, kind 0 keep, 1 delete, 2 insert. The runs are
+ * rebuilt from a search's trace by walking its direction bits backwards
+ * and replaying the snakes forwards.
+ */
+function reconstructRuns(A, B, N, M, D, kF, trace) {
   // Walk the trace backwards from the end, collecting the edits in
   // reverse: each depth contributes its one edit, deletion or insertion.
   const revOps = [];
@@ -218,7 +260,7 @@ function myersRuns(A, B, N, M) {
   for (let d = D; d >= 1; d--) {
     const j = (k + d) / 2;
     const t = (d * (d + 1)) / 2 + j;
-    const word = (t / 32) | 0;
+    const word = Math.floor(t / 32);
     const isDel = (trace[word] >>> (t - word * 32)) & 1;
     if (isDel) {
       revOps.push(DELETE);
@@ -235,16 +277,8 @@ function myersRuns(A, B, N, M) {
   // the search followed, so the runs are the search's runs.
   const kinds = [];
   const counts = [];
-  const pushRun = (kind, count) => {
-    if (count <= 0) return;
-    if (kinds.length > 0 && kinds[kinds.length - 1] === kind) counts[counts.length - 1] += count;
-    else {
-      kinds.push(kind);
-      counts.push(count);
-    }
-  };
-  x = 0;
-  y = 0;
+  let x = 0;
+  let y = 0;
   for (let i = revOps.length - 1; i >= 0; i--) {
     let s = 0;
     while (x < N && y < M && A[x] === B[y]) {
@@ -252,12 +286,12 @@ function myersRuns(A, B, N, M) {
       y++;
       s++;
     }
-    if (s > 0) pushRun(KEEP, s);
+    if (s > 0) pushRun(kinds, counts, KEEP, s);
     if (revOps[i] === DELETE) {
-      pushRun(DELETE, 1);
+      pushRun(kinds, counts, DELETE, 1);
       x++;
     } else {
-      pushRun(INSERT, 1);
+      pushRun(kinds, counts, INSERT, 1);
       y++;
     }
   }
@@ -267,7 +301,7 @@ function myersRuns(A, B, N, M) {
     y++;
     s++;
   }
-  if (s > 0) pushRun(KEEP, s);
+  if (s > 0) pushRun(kinds, counts, KEEP, s);
   return { kinds, counts };
 }
 
@@ -284,49 +318,34 @@ export function run(input) {
   const oldText = input.old;
   const newText = input.new;
 
-  // One integer per distinct line, shared by both texts, so equal lines are
-  // equal integers and the search never compares strings.
-  const interned = new Map();
-  let nextId = 0;
-  const intern = (line) => {
-    const found = interned.get(line);
-    if (found !== undefined) return found;
-    const id = nextId++;
-    interned.set(line, id);
-    return id;
-  };
-  const oldT = tokenize(oldText, intern);
-  const newT = tokenize(newText, intern);
-  const oldLines = oldT.lines;
-  const newLines = newT.lines;
-  const n = oldT.ids.length;
-  const m = newT.ids.length;
-  const a = new Int32Array(n);
-  for (let i = 0; i < n; i++) a[i] = oldT.ids[i];
-  const b = new Int32Array(m);
-  for (let i = 0; i < m; i++) b[i] = newT.ids[i];
+  const oldLines = splitLines(oldText);
+  const newLines = splitLines(newText);
+  const n = oldLines.length;
+  const m = newLines.length;
 
-  // The common prefix, then the common suffix of what is left.
+  // The common prefix, then the common suffix of what is left — by direct
+  // string comparison, so only the middle lines ever reach the intern map.
   let prefix = 0;
-  while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix++;
+  while (prefix < n && prefix < m && oldLines[prefix] === newLines[prefix]) prefix++;
   let suffix = 0;
-  while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) suffix++;
+  while (suffix < n - prefix && suffix < m - prefix && oldLines[n - 1 - suffix] === newLines[m - 1 - suffix]) suffix++;
+
+  // One integer per distinct middle line, shared by both texts, so equal
+  // lines are equal integers and the search never compares strings.
+  const interned = new Map();
+  const aRes = internRange(oldLines, prefix, n - suffix, interned, 0);
+  const bRes = internRange(newLines, prefix, m - suffix, interned, aRes.nextId);
+  const a = aRes.ids;
+  const b = bRes.ids;
 
   // The runs: the kept prefix, the middle's edit runs, the kept suffix.
-  const mid = myersRuns(a.subarray(prefix, n - suffix), b.subarray(prefix, m - suffix), n - prefix - suffix, m - prefix - suffix);
+  const found = myersSearch(a, b, n - prefix - suffix, m - prefix - suffix);
+  const mid = reconstructRuns(a, b, n - prefix - suffix, m - prefix - suffix, found.D, found.kF, found.trace);
   const kinds = [];
   const counts = [];
-  const pushRun = (kind, count) => {
-    if (count <= 0) return;
-    if (kinds.length > 0 && kinds[kinds.length - 1] === kind) counts[counts.length - 1] += count;
-    else {
-      kinds.push(kind);
-      counts.push(count);
-    }
-  };
-  pushRun(KEEP, prefix);
-  for (let i = 0; i < mid.kinds.length; i++) pushRun(mid.kinds[i], mid.counts[i]);
-  pushRun(KEEP, suffix);
+  pushRun(kinds, counts, KEEP, prefix);
+  for (let i = 0; i < mid.kinds.length; i++) pushRun(kinds, counts, mid.kinds[i], mid.counts[i]);
+  pushRun(kinds, counts, KEEP, suffix);
 
   // The change runs: each a stretch of deletions and insertions between two kept lines, at old line o and new line p.
   const changes = [];
